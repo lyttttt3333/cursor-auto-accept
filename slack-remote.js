@@ -46,13 +46,45 @@ async function sendText(text) {
 async function sendScreenshot(page, caption) {
   try {
     const buf = await page.screenshot({ encoding: 'binary' });
-    const form = new FormData();
-    form.append('channels', SLACK_CHANNEL);
-    form.append('initial_comment', caption || '📸 Cursor screenshot');
-    form.append('file', new Blob([buf], { type: 'image/png' }), 'cursor.png');
-    return slackApi('files.uploadV2', null, form);
+    const bytes = buf.length;
+
+    // Step 1: Get upload URL
+    const urlRes = await fetch(
+      `${SLACK_API}/files.getUploadURLExternal?filename=cursor.png&length=${bytes}`, {
+        method: 'GET',
+        headers: { 'Authorization': `Bearer ${SLACK_BOT_TOKEN}` },
+      }).then(r => r.json());
+    if (!urlRes.ok) {
+      log(`getUploadURL failed: ${urlRes.error}`);
+      await sendText(`⚠️ Screenshot failed: ${urlRes.error}\n${caption}`);
+      return;
+    }
+
+    // Step 2: Upload file to the URL
+    const uploadRes = await fetch(urlRes.upload_url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: buf,
+    });
+    if (!uploadRes.ok) {
+      log(`File upload failed: ${uploadRes.status}`);
+      await sendText(`⚠️ Screenshot upload failed\n${caption}`);
+      return;
+    }
+
+    // Step 3: Complete the upload and share to channel
+    const completeRes = await slackApi('files.completeUploadExternal', {
+      files: [{ id: urlRes.file_id, title: 'Cursor Screenshot' }],
+      channel_id: SLACK_CHANNEL,
+      initial_comment: caption || '📸 Cursor screenshot',
+    });
+    if (!completeRes.ok) {
+      log(`completeUpload failed: ${completeRes.error}`);
+      await sendText(`⚠️ Screenshot share failed: ${completeRes.error}\n${caption}`);
+    }
   } catch (e) {
-    return sendText(`⚠️ Screenshot failed: ${e.message}`);
+    log(`Screenshot error: ${e.message}`);
+    await sendText(`⚠️ Screenshot failed: ${e.message}`);
   }
 }
 
