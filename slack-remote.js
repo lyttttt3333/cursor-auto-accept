@@ -164,48 +164,49 @@ async function handleMessage(text) {
   const page = await _getPage();
   if (!text || !page) return;
 
-  if (text === '/ss' || text === '/screenshot') {
+  if (text === 'ss' || text === 'screenshot') {
     log('Screenshot requested');
     await sendScreenshot(page, '📸 Current Cursor state');
     return;
   }
 
-  if (text === '/status') {
+  if (text === 'status') {
     await sendText('✅ Auto-accept script is running.');
     return;
   }
 
-  if (text === '/help') {
+  if (text === 'help') {
     await sendText(
       '🤖 *Cursor Remote Control*\n\n' +
-      '`/ss` — Screenshot\n' +
-      '`/status` — Check if running\n' +
-      '`/click <text>` — Click button by text\n' +
-      '`/key <combo>` — Key combo (e.g. `cmd+shift+p`, `enter`, `esc`)\n' +
-      '`/type <text>` — Type without pressing Enter\n' +
+      '`ss` — Screenshot\n' +
+      '`status` — Check if running\n' +
+      '`click <text>` — Click button by text\n' +
+      '`key <combo>` — Key combo (e.g. `cmd+shift+p`, `enter`, `esc`)\n' +
+      '`type <text>` — Type without pressing Enter\n' +
+      '`say <text>` — Type into Cursor chat + Enter\n' +
       'Any other text — Type into Cursor chat + Enter'
     );
     return;
   }
 
-  if (text.startsWith('/click ')) {
-    const target = text.slice(7).trim();
+  if (text.startsWith('click ')) {
+    const target = text.slice(6).trim();
     log(`Click requested: "${target}"`);
     const ok = await clickButtonByText(target);
     await sendText(ok ? `✅ Clicked "${target}"` : `❌ Button "${target}" not found`);
     return;
   }
 
-  if (text.startsWith('/key ')) {
-    const combo = text.slice(5).trim();
+  if (text.startsWith('key ')) {
+    const combo = text.slice(4).trim();
     log(`Key combo: ${combo}`);
     await sendKeyCombo(combo);
     await sendText(`⌨️ Sent: ${combo}`);
     return;
   }
 
-  if (text.startsWith('/type ')) {
-    const content = text.slice(6);
+  if (text.startsWith('type ')) {
+    const content = text.slice(5);
     log(`Type (no enter): "${content}"`);
     const p = await _getPage();
     const client = await p.target().createCDPSession();
@@ -214,6 +215,14 @@ async function handleMessage(text) {
     }
     await client.detach();
     await sendText(`✅ Typed: ${content}`);
+    return;
+  }
+
+  if (text.startsWith('say ')) {
+    const content = text.slice(4);
+    log(`Typing into Cursor: "${content}"`);
+    await typeIntoCursor(content);
+    await sendText(`✅ Sent to Cursor: ${content}`);
     return;
   }
 
