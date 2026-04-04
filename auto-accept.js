@@ -307,6 +307,9 @@ async function run() {
   if (slackRemote.enabled()) {
     log('💬  Slack remote control enabled (two-way: screenshot + reply)');
   }
+  if (slackRemote.enabled() || tgRemote.enabled()) {
+    log(`⏳  Stuck detection: notify after ${STUCK_TIMEOUT_MS / 1000}s idle with visible buttons`);
+  }
   if (notifyEnabled()) {
     const channels = [];
     if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push('Telegram');
@@ -321,6 +324,12 @@ async function run() {
   let browser = null;
   let running = true;
   let lifetime = 0;
+
+  // Stuck detection: if no auto-clicks for STUCK_TIMEOUT_MS and there are
+  // visible interactive elements, notify via Slack/TG.
+  const STUCK_TIMEOUT_MS = parseInt(process.env.STUCK_TIMEOUT_MS, 10) || 60000;
+  let lastClickTime = Date.now();
+  let stuckNotified = false;
 
   process.on('SIGINT', () => {
     log(`\nStopping. Total auto-clicks this session: ${lifetime}`);
@@ -362,7 +371,50 @@ async function run() {
     }
 
     try {
-      lifetime += await pollAllPages(browser);
+      const clicked = await pollAllPages(browser);
+      lifetime += clicked;
+
+      if (clicked > 0) {
+        lastClickTime = Date.now();
+        stuckNotified = false;
+      }
+
+      // Stuck detection
+      const idleMs = Date.now() - lastClickTime;
+      if (idleMs > STUCK_TIMEOUT_MS && !stuckNotified) {
+        const page = (await browser.pages())[0];
+        if (page) {
+          const hasInteractive = await page.evaluate(() => {
+            const dominated = document.querySelectorAll(
+              '.ui-shell-tool-call__approval-row button, ' +
+              'button.ui-button, ' +
+              'button.hoverButton.partialHoverButton, ' +
+              'a.monaco-button.monaco-text-button'
+            );
+            for (const el of dominated) {
+              if (el.offsetParent !== null) return true;
+            }
+            return false;
+          }).catch(() => false);
+
+          if (hasInteractive) {
+            stuckNotified = true;
+            warn('Agent appears stuck — interactive elements detected but no auto-clicks');
+            if (slackRemote.enabled()) {
+              await slackRemote.notifyBlocked(
+                '⏳ Agent may be stuck — no auto-clicks for ' +
+                Math.round(idleMs / 1000) + 's but interactive buttons are visible.\n' +
+                'Send `ss` to check, or `click <text>` to unblock.'
+              );
+            } else if (tgRemote.enabled()) {
+              await tgRemote.notifyBlocked(
+                '⏳ Agent may be stuck — no auto-clicks for ' +
+                Math.round(idleMs / 1000) + 's but interactive buttons are visible.'
+              );
+            }
+          }
+        }
+      }
     } catch {
       // will reconnect on next loop
     }
