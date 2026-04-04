@@ -228,19 +228,41 @@ async function findAndClickInFrame(frame) {
         }
       }
 
-      // === Strategy 7: Detect unknown approval-like buttons for notification ===
-      const approvalContainers = document.querySelectorAll(
-        '.ui-shell-tool-call__approval-row, [class*="approval"], [class*="confirm"], [class*="dialog"]'
-      );
-      for (const container of approvalContainers) {
-        const btns = container.querySelectorAll('button, [role="button"]');
-        for (const btn of btns) {
-          if (btn.offsetParent === null) continue;
-          const text = clean(btn.textContent || '');
-          if (!text || text.length > 40) continue;
-          if (WL.has(text) || BL.has(text) || NOISE.has(text)) continue;
-          unknown.push(btn.textContent.trim());
+      // === Strategy 7: Detect popups/dialogs needing manual action ===
+      // Scan overlays, dialogs, quick-input, notifications for unknown buttons
+      const popupSelectors = [
+        '.ui-shell-tool-call__approval-row',
+        '[class*="approval"]',
+        '[class*="dialog"]',
+        '[class*="modal"]',
+        '[class*="overlay"]',
+        '.quick-input-widget.show-file-icons',
+        '[class*="notification-toast"]',
+        '.monaco-dialog-box',
+      ];
+      for (const sel of popupSelectors) {
+        const containers = document.querySelectorAll(sel);
+        for (const container of containers) {
+          if (container.offsetParent === null && !container.classList.contains('show-file-icons')) continue;
+          const btns = container.querySelectorAll('button, [role="button"], a.monaco-button');
+          for (const btn of btns) {
+            if (btn.offsetParent === null) continue;
+            const text = clean(btn.textContent || '');
+            if (!text || text.length > 40) continue;
+            if (WL.has(text) || BL.has(text) || NOISE.has(text)) continue;
+            unknown.push(btn.textContent.trim());
+          }
         }
+      }
+
+      // Also detect the mode-switch banner (Cursor-specific)
+      const switchBanners = document.querySelectorAll(
+        '[class*="switch-mode"], [class*="mode-switch"], [class*="SwitchMode"]'
+      );
+      for (const el of switchBanners) {
+        if (el.offsetParent === null) continue;
+        const text = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+        if (text) unknown.push('Mode Switch: ' + text);
       }
 
       return { clicked: results, unknown };
@@ -250,6 +272,8 @@ async function findAndClickInFrame(frame) {
     return { clicked: [], unknown: [] };
   }
 }
+
+const _recentlyNotified = new Map(); // label -> timestamp
 
 async function pollAllPages(browser) {
   let totalClicked = 0;
@@ -275,23 +299,32 @@ async function pollAllPages(browser) {
 
   if (allUnknown.length > 0) {
     const uniqueLabels = [...new Set(allUnknown)];
-    warn(`Unknown button(s) detected: ${uniqueLabels.join(', ')}`);
+    // Dedup: only notify once per label per 30s
+    const now = Date.now();
+    const newLabels = uniqueLabels.filter(l => {
+      const last = _recentlyNotified.get(l);
+      return !last || (now - last) > 30000;
+    });
+    if (newLabels.length > 0) {
+      for (const l of newLabels) _recentlyNotified.set(l, now);
+      warn(`Unknown element(s) detected: ${newLabels.join(', ')}`);
 
-    if (slackRemote.enabled()) {
-      await slackRemote.notifyBlocked(
-        `Unknown button(s): *${uniqueLabels.join(', ')}*\nReply \`/click <text>\` to click one.`,
-        uniqueLabels
-      );
-    } else if (tgRemote.enabled()) {
-      await tgRemote.notifyBlocked(
-        `Unknown button(s): <b>${uniqueLabels.join(', ')}</b>\nReply with text or tap a button below.`,
-        uniqueLabels
-      );
-    } else if (notifyEnabled()) {
-      await sendNotification(
-        'Cursor: Unknown approval button detected',
-        `Button(s): ${uniqueLabels.join(', ')}\nManual action may be needed.`
-      );
+      if (slackRemote.enabled()) {
+        await slackRemote.notifyBlocked(
+          `🔔 *Unknown element detected*\n${newLabels.join(', ')}\nSend \`ss\` to screenshot, \`click <text>\` to click.`,
+          newLabels
+        );
+      } else if (tgRemote.enabled()) {
+        await tgRemote.notifyBlocked(
+          `Unknown element(s): <b>${newLabels.join(', ')}</b>\nReply with text or tap a button below.`,
+          newLabels
+        );
+      } else if (notifyEnabled()) {
+        await sendNotification(
+          'Cursor: Unknown element detected',
+          `Element(s): ${newLabels.join(', ')}\nManual action may be needed.`
+        );
+      }
     }
   }
 
