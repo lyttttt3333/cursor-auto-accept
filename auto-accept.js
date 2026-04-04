@@ -315,6 +315,7 @@ async function run() {
       try {
         browser = await puppeteer.connect({
           browserURL: `http://127.0.0.1:${CDP_PORT}`,
+          defaultViewport: null,
         });
         log('🔗  Connected to Cursor via CDP');
         log('Monitoring for Run / Accept / Keep buttons...\n');
