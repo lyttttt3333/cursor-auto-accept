@@ -7,6 +7,18 @@ const CDP_PORT = process.env.CDP_PORT || 9222;
 const POLL_MS  = parseInt(process.env.POLL_MS, 10) || 300;
 const RECONNECT_MS = 3000;
 
+// --- Notification config (set via env vars) ---
+// Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+// WeChat (via WeCom webhook): WECOM_WEBHOOK_URL
+// WeChat (via PushPlus): PUSHPLUS_TOKEN
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_CHAT_ID   = process.env.TELEGRAM_CHAT_ID || '';
+const WECOM_WEBHOOK_URL  = process.env.WECOM_WEBHOOK_URL || '';
+const PUSHPLUS_TOKEN      = process.env.PUSHPLUS_TOKEN || '';
+const NOTIFY_COOLDOWN_MS  = parseInt(process.env.NOTIFY_COOLDOWN_MS, 10) || 30000;
+
+let lastNotifyTime = 0;
+
 function ts() {
   return new Date().toLocaleTimeString();
 }
@@ -16,6 +28,72 @@ function warn(msg) { console.warn(`[${ts()}] ⚠  ${msg}`); }
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function notifyEnabled() {
+  return !!(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) ||
+         !!WECOM_WEBHOOK_URL ||
+         !!PUSHPLUS_TOKEN;
+}
+
+async function sendNotification(title, body) {
+  const now = Date.now();
+  if (now - lastNotifyTime < NOTIFY_COOLDOWN_MS) return;
+  lastNotifyTime = now;
+
+  const message = `🔔 ${title}\n${body}\n\n⏰ ${new Date().toLocaleString()}`;
+  log(`📨  Sending notification: ${title}`);
+
+  // Telegram
+  if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+    try {
+      const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: TELEGRAM_CHAT_ID,
+          text: message,
+          parse_mode: 'HTML',
+        }),
+      });
+    } catch (e) {
+      warn(`Telegram notify failed: ${e.message}`);
+    }
+  }
+
+  // WeCom (企业微信) webhook
+  if (WECOM_WEBHOOK_URL) {
+    try {
+      await fetch(WECOM_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msgtype: 'text',
+          text: { content: message },
+        }),
+      });
+    } catch (e) {
+      warn(`WeCom notify failed: ${e.message}`);
+    }
+  }
+
+  // PushPlus (微信推送)
+  if (PUSHPLUS_TOKEN) {
+    try {
+      await fetch('https://www.pushplus.plus/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: PUSHPLUS_TOKEN,
+          title,
+          content: body,
+        }),
+      });
+    } catch (e) {
+      warn(`PushPlus notify failed: ${e.message}`);
+    }
+  }
 }
 
 // Strip keyboard-shortcut hints like ⏎ Esc ⌘Y ⌘N from button text
@@ -33,6 +111,7 @@ async function findAndClickInFrame(frame) {
   try {
     const clicked = await frame.evaluate(() => {
       const results = [];
+      const unknown = [];
       const ALREADY = new Set();
 
       function clean(raw) {
@@ -53,6 +132,9 @@ async function findAndClickInFrame(frame) {
       const BL = new Set([
         'skip', 'undo file', 'undo all', 'undo', 'reject', 'cancel',
         'deny', 'no', 'review', 'new agent', 'browse marketplace', 'stop',
+      ]);
+      const NOISE = new Set([
+        'cursor_test', 'outline', 'timeline', 'cursor tab',
       ]);
 
       function tag(el) { return (el || '').tagName?.toLowerCase(); }
@@ -144,37 +226,75 @@ async function findAndClickInFrame(frame) {
         }
       }
 
-      return results;
+      // === Strategy 7: Detect unknown approval-like buttons for notification ===
+      const approvalContainers = document.querySelectorAll(
+        '.ui-shell-tool-call__approval-row, [class*="approval"], [class*="confirm"], [class*="dialog"]'
+      );
+      for (const container of approvalContainers) {
+        const btns = container.querySelectorAll('button, [role="button"]');
+        for (const btn of btns) {
+          if (btn.offsetParent === null) continue;
+          const text = clean(btn.textContent || '');
+          if (!text || text.length > 40) continue;
+          if (WL.has(text) || BL.has(text) || NOISE.has(text)) continue;
+          unknown.push(btn.textContent.trim());
+        }
+      }
+
+      return { clicked: results, unknown };
     });
-    return clicked || [];
+    return clicked || { clicked: [], unknown: [] };
   } catch {
-    return [];
+    return { clicked: [], unknown: [] };
   }
 }
 
 async function pollAllPages(browser) {
-  let total = 0;
+  let totalClicked = 0;
+  const allUnknown = [];
   const pages = await browser.pages();
 
   for (const page of pages) {
     try {
       for (const frame of page.frames()) {
-        const clicked = await findAndClickInFrame(frame);
+        const { clicked, unknown } = await findAndClickInFrame(frame);
         for (const label of clicked) {
           log(`✅  Auto-clicked: "${label}"`);
-          total++;
+          totalClicked++;
+        }
+        if (unknown?.length) {
+          allUnknown.push(...unknown);
         }
       }
     } catch {
       // page may have been closed mid-scan
     }
   }
-  return total;
+
+  if (allUnknown.length > 0 && notifyEnabled()) {
+    const uniqueLabels = [...new Set(allUnknown)];
+    warn(`Unknown button(s) detected: ${uniqueLabels.join(', ')}`);
+    await sendNotification(
+      'Cursor: Unknown approval button detected',
+      `Button(s): ${uniqueLabels.join(', ')}\nThe auto-accept script did not click these. Manual action may be needed.`
+    );
+  }
+
+  return totalClicked;
 }
 
 async function run() {
   log('Cursor Auto-Accept starting...');
   log(`CDP port: ${CDP_PORT}  |  Poll interval: ${POLL_MS}ms`);
+  if (notifyEnabled()) {
+    const channels = [];
+    if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push('Telegram');
+    if (WECOM_WEBHOOK_URL) channels.push('WeCom');
+    if (PUSHPLUS_TOKEN) channels.push('PushPlus');
+    log(`📨  Notifications enabled: ${channels.join(', ')} (cooldown: ${NOTIFY_COOLDOWN_MS / 1000}s)`);
+  } else {
+    log('📨  Notifications disabled (set TELEGRAM_*, WECOM_*, or PUSHPLUS_* env vars to enable)');
+  }
   log('Press Ctrl+C to stop.\n');
 
   let browser = null;

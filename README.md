@@ -76,7 +76,12 @@ Press `Ctrl+C` in the script's terminal. Cursor returns to normal manual-approva
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
 | `CDP_PORT` | `9222` | Chrome DevTools Protocol port |
-| `POLL_MS` | `500` | Polling interval in milliseconds |
+| `POLL_MS` | `300` | Polling interval in milliseconds |
+| `TELEGRAM_BOT_TOKEN` | — | Telegram Bot API token (from @BotFather) |
+| `TELEGRAM_CHAT_ID` | — | Telegram chat/user ID to send messages to |
+| `WECOM_WEBHOOK_URL` | — | WeCom (企业微信) bot webhook URL |
+| `PUSHPLUS_TOKEN` | — | [PushPlus](https://www.pushplus.plus/) token for WeChat push |
+| `NOTIFY_COOLDOWN_MS` | `30000` | Min interval between notifications (ms) |
 
 Example with custom settings:
 
@@ -84,20 +89,55 @@ Example with custom settings:
 CDP_PORT=9333 POLL_MS=200 npm start
 ```
 
+## Fallback Notifications (Telegram / WeChat)
+
+When the script encounters an approval button it doesn't recognize (not in whitelist or blacklist), it sends a push notification so you can manually intervene. This is a safety net for unexpected dialogs.
+
+### Telegram
+
+1. Create a bot via [@BotFather](https://t.me/BotFather), copy the token
+2. Get your chat ID via [@userinfobot](https://t.me/userinfobot)
+3. Run:
+
+```bash
+TELEGRAM_BOT_TOKEN=123456:ABC-DEF TELEGRAM_CHAT_ID=your_id npm start
+```
+
+### WeChat via WeCom (企业微信) Webhook
+
+1. In your WeCom group, add a bot and copy the webhook URL
+2. Run:
+
+```bash
+WECOM_WEBHOOK_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx" npm start
+```
+
+### WeChat via PushPlus (微信推送)
+
+1. Sign up at [pushplus.plus](https://www.pushplus.plus/), copy your token
+2. Run:
+
+```bash
+PUSHPLUS_TOKEN=your_token npm start
+```
+
+You can enable multiple channels simultaneously. Notifications are rate-limited (default: once per 30 seconds) to avoid spam.
+
 ## What Gets Auto-Clicked
 
-The script uses four strategies to catch all approval types in Cursor:
+The script uses seven strategies to catch all approval types in Cursor:
 
 | Approval Type | What's Clicked | How It's Detected |
 |--------------|----------------|-------------------|
+| Terminal commands | "Run" button | `button.ui-button` inside `.ui-shell-tool-call__approval-row` |
 | Inline code edits | Accept button (⌘Y) | `button.partialHoverButton` (non-secondary) |
 | File changes | "Keep File" / "Keep All" | `<span class="truncate">` text match |
-| Terminal commands | "Run" / "Run Command" | `<span class="truncate">` or `<button>` text match |
 | Dialogs | "OK" / "Accept" / "Allow" | `.monaco-button` text match |
+| **Unknown buttons** | **Not clicked — sends notification** | Buttons in approval containers not in whitelist |
 
-Full text whitelist (case-insensitive): `Keep File`, `Keep All`, `Run`, `Accept`, `Allow`, `Approve`, `Run Command`, `Save All & Run`, `Accept All`, `Continue`, `Proceed`, `Yes`, `Confirm`.
+Full text whitelist (case-insensitive): `Run`, `Keep File`, `Keep All`, `Accept`, `Allow`, `Approve`, `Run Command`, `Save All & Run`, `Accept All`, `Continue`, `Proceed`, `Yes`, `Confirm`, `OK`.
 
-To modify, edit the `TEXT_WHITELIST` set in `auto-accept.js`.
+To modify, edit the `WL` set in `auto-accept.js`.
 
 ## Troubleshooting
 
