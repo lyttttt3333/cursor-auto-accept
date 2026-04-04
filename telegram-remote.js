@@ -6,6 +6,17 @@
 const TG = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN || ''}`;
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 
+// Proxy support for regions where Telegram is blocked.
+// Set HTTPS_PROXY or HTTP_PROXY env var, e.g. http://127.0.0.1:7890
+const PROXY_URL = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || '';
+let proxyDispatcher = null;
+if (PROXY_URL) {
+  try {
+    const { ProxyAgent } = require('undici');
+    proxyDispatcher = new ProxyAgent(PROXY_URL);
+  } catch {}
+}
+
 let updateOffset = 0;
 let _getPage = null;       // () => Promise<Page>
 let _getCDPClient = null;  // () => Promise<CDPSession>
@@ -23,6 +34,7 @@ function log(msg) {
 async function tgApi(method, body, formData) {
   const url = `${TG}/${method}`;
   const opts = { method: 'POST' };
+  if (proxyDispatcher) opts.dispatcher = proxyDispatcher;
   if (formData) {
     opts.body = formData;
   } else if (body) {
@@ -258,27 +270,43 @@ async function pollOnce() {
       timeout: 10,
       allowed_updates: ['message', 'callback_query'],
     });
-    if (!res.ok || !res.result) return;
+    if (!res.ok) {
+      log(`getUpdates failed: ${JSON.stringify(res).slice(0, 200)}`);
+      return;
+    }
+    if (!res.result || res.result.length === 0) return;
+
+    log(`Received ${res.result.length} update(s)`);
 
     for (const update of res.result) {
       updateOffset = update.update_id + 1;
       try {
-        if (update.message && String(update.message.chat.id) === String(CHAT_ID)) {
-          await handleMessage(update.message);
+        if (update.message) {
+          const chatId = String(update.message.chat.id);
+          const expected = String(CHAT_ID);
+          if (chatId === expected) {
+            await handleMessage(update.message);
+          } else {
+            log(`Ignored message from chat ${chatId} (expected ${expected})`);
+          }
         }
-        if (update.callback_query && String(update.callback_query.from.id) === String(CHAT_ID)) {
-          await handleCallbackQuery(update.callback_query);
+        if (update.callback_query) {
+          const fromId = String(update.callback_query.from.id);
+          if (fromId === String(CHAT_ID)) {
+            await handleCallbackQuery(update.callback_query);
+          }
         }
       } catch (e) {
         log(`Error handling update: ${e.message}`);
       }
     }
-  } catch {
-    // network error, will retry
+  } catch (e) {
+    log(`Poll error: ${e.message}`);
   }
 }
 
 async function startPolling() {
+  if (PROXY_URL) log(`Using proxy: ${PROXY_URL}`);
   log('Telegram bot polling started');
   while (true) {
     await pollOnce();
@@ -315,9 +343,13 @@ async function notifyBlocked(description, buttonLabels) {
   }
 }
 
+let _pollingStarted = false;
+
 function start(pageGetter) {
   if (!enabled()) return;
   init(pageGetter);
+  if (_pollingStarted) return;
+  _pollingStarted = true;
   startPolling().catch(e => log(`Polling error: ${e.message}`));
 }
 

@@ -3,6 +3,7 @@
 
 const puppeteer = require('puppeteer-core');
 const tgRemote = require('./telegram-remote');
+const slackRemote = require('./slack-remote');
 
 const CDP_PORT = process.env.CDP_PORT || 9222;
 const POLL_MS  = parseInt(process.env.POLL_MS, 10) || 300;
@@ -276,7 +277,12 @@ async function pollAllPages(browser) {
     const uniqueLabels = [...new Set(allUnknown)];
     warn(`Unknown button(s) detected: ${uniqueLabels.join(', ')}`);
 
-    if (tgRemote.enabled()) {
+    if (slackRemote.enabled()) {
+      await slackRemote.notifyBlocked(
+        `Unknown button(s): *${uniqueLabels.join(', ')}*\nReply \`/click <text>\` to click one.`,
+        uniqueLabels
+      );
+    } else if (tgRemote.enabled()) {
       await tgRemote.notifyBlocked(
         `Unknown button(s): <b>${uniqueLabels.join(', ')}</b>\nReply with text or tap a button below.`,
         uniqueLabels
@@ -297,6 +303,9 @@ async function run() {
   log(`CDP port: ${CDP_PORT}  |  Poll interval: ${POLL_MS}ms`);
   if (tgRemote.enabled()) {
     log('🤖  Telegram remote control enabled (two-way: screenshot + reply)');
+  }
+  if (slackRemote.enabled()) {
+    log('💬  Slack remote control enabled (two-way: screenshot + reply)');
   }
   if (notifyEnabled()) {
     const channels = [];
@@ -332,9 +341,11 @@ async function run() {
         log('🔗  Connected to Cursor via CDP');
         log('Monitoring for Run / Accept / Keep buttons...\n');
 
-        tgRemote.start(async () => {
+        const pageGetter = async () => {
           try { return (await browser.pages())[0]; } catch { return null; }
-        });
+        };
+        tgRemote.start(pageGetter);
+        slackRemote.start(pageGetter);
 
         browser.on('disconnected', () => {
           warn('Lost connection to Cursor. Will retry...');
