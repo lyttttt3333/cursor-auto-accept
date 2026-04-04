@@ -1,0 +1,12 @@
+{
+  "name": "cursor-auto-accept",
+  "version": "1.0.0",
+  "description": "Auto-accept/run buttons in Cursor via Chrome DevTools Protocol",
+  "main": "auto-accept.js",
+  "scripts": {
+    "start": "node auto-accept.js"
+  },
+  "dependencies": {
+    "puppeteer-core": "^24.0.0"
+  }
+}
