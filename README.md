@@ -93,11 +93,33 @@ CDP_PORT=9333 POLL_MS=200 npm start
 
 When the script encounters an approval button it doesn't recognize (not in whitelist or blacklist), it sends a push notification so you can manually intervene. This is a safety net for unexpected dialogs.
 
-### Telegram
+### Telegram (Two-Way Remote Control)
+
+When configured, Telegram becomes a full remote control for Cursor — not just one-way notifications.
+
+**What it does:**
+- Blocked by unknown button → sends **screenshot + inline buttons** to TG
+- You reply with text → **typed into Cursor chat + Enter**
+- You tap an inline button → **clicks that button in Cursor**
+- You can send commands anytime (even when not blocked)
+
+**TG Bot commands:**
+| Command | Action |
+|---------|--------|
+| `/ss` | Take and send a screenshot |
+| `/status` | Check if script is running |
+| `/click <text>` | Click a button matching the text |
+| `/key <combo>` | Send key combo (e.g. `cmd+shift+p`, `enter`, `esc`) |
+| `/type <text>` | Type text without pressing Enter |
+| `/help` | Show all commands |
+| Any other text | Type into Cursor chat + press Enter |
+
+**Setup:**
 
 1. Create a bot via [@BotFather](https://t.me/BotFather), copy the token
 2. Get your chat ID via [@userinfobot](https://t.me/userinfobot)
-3. Run:
+3. **Send any message to your bot first** (so it can reply to you)
+4. Run:
 
 ```bash
 TELEGRAM_BOT_TOKEN=123456:ABC-DEF TELEGRAM_CHAT_ID=your_id npm start

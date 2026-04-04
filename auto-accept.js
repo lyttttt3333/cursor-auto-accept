@@ -2,6 +2,7 @@
 'use strict';
 
 const puppeteer = require('puppeteer-core');
+const tgRemote = require('./telegram-remote');
 
 const CDP_PORT = process.env.CDP_PORT || 9222;
 const POLL_MS  = parseInt(process.env.POLL_MS, 10) || 300;
@@ -271,13 +272,21 @@ async function pollAllPages(browser) {
     }
   }
 
-  if (allUnknown.length > 0 && notifyEnabled()) {
+  if (allUnknown.length > 0) {
     const uniqueLabels = [...new Set(allUnknown)];
     warn(`Unknown button(s) detected: ${uniqueLabels.join(', ')}`);
-    await sendNotification(
-      'Cursor: Unknown approval button detected',
-      `Button(s): ${uniqueLabels.join(', ')}\nThe auto-accept script did not click these. Manual action may be needed.`
-    );
+
+    if (tgRemote.enabled()) {
+      await tgRemote.notifyBlocked(
+        `Unknown button(s): <b>${uniqueLabels.join(', ')}</b>\nReply with text or tap a button below.`,
+        uniqueLabels
+      );
+    } else if (notifyEnabled()) {
+      await sendNotification(
+        'Cursor: Unknown approval button detected',
+        `Button(s): ${uniqueLabels.join(', ')}\nManual action may be needed.`
+      );
+    }
   }
 
   return totalClicked;
@@ -286,6 +295,9 @@ async function pollAllPages(browser) {
 async function run() {
   log('Cursor Auto-Accept starting...');
   log(`CDP port: ${CDP_PORT}  |  Poll interval: ${POLL_MS}ms`);
+  if (tgRemote.enabled()) {
+    log('🤖  Telegram remote control enabled (two-way: screenshot + reply)');
+  }
   if (notifyEnabled()) {
     const channels = [];
     if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push('Telegram');
@@ -319,6 +331,10 @@ async function run() {
         });
         log('🔗  Connected to Cursor via CDP');
         log('Monitoring for Run / Accept / Keep buttons...\n');
+
+        tgRemote.start(async () => {
+          try { return (await browser.pages())[0]; } catch { return null; }
+        });
 
         browser.on('disconnected', () => {
           warn('Lost connection to Cursor. Will retry...');
