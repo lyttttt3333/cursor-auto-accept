@@ -127,7 +127,7 @@ async function findAndClickInFrame(frame) {
       const WL = new Set([
         'run', 'keep file', 'keep all', 'accept', 'allow', 'approve',
         'run command', 'save all & run', 'accept all', 'continue',
-        'proceed', 'yes', 'confirm', 'ok',
+        'proceed', 'yes', 'confirm',
       ]);
       const BL = new Set([
         'skip', 'undo file', 'undo all', 'undo', 'reject', 'cancel',
