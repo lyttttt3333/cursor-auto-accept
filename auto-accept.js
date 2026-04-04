@@ -316,7 +316,7 @@ async function run() {
   } else {
     log('📨  Notifications disabled (set TELEGRAM_*, WECOM_*, or PUSHPLUS_* env vars to enable)');
   }
-  const STUCK_TIMEOUT_MS = parseInt(process.env.STUCK_TIMEOUT_MS, 10) || 60000;
+  const STUCK_TIMEOUT_MS = parseInt(process.env.STUCK_TIMEOUT_MS, 10) || 15000;
   if (slackRemote.enabled() || tgRemote.enabled()) {
     log(`⏳  Stuck detection: notify after ${STUCK_TIMEOUT_MS / 1000}s idle with visible buttons`);
   }
@@ -381,33 +381,41 @@ async function run() {
       if (idleMs > STUCK_TIMEOUT_MS && !stuckNotified) {
         const page = (await browser.pages())[0];
         if (page) {
-          const hasInteractive = await page.evaluate(() => {
-            const dominated = document.querySelectorAll(
-              '.ui-shell-tool-call__approval-row button, ' +
-              'button.ui-button, ' +
-              'button.hoverButton.partialHoverButton, ' +
-              'a.monaco-button.monaco-text-button'
-            );
-            for (const el of dominated) {
-              if (el.offsetParent !== null) return true;
+          const stuckInfo = await page.evaluate(() => {
+            const selectors = [
+              '.ui-shell-tool-call__approval-row button',
+              'button.ui-button',
+              'button.hoverButton.partialHoverButton',
+              'a.monaco-button.monaco-text-button',
+              '[class*="switch-mode"]',
+              '[class*="dialog"] button',
+              '[class*="notification"] button',
+              '[class*="modal"] button',
+            ];
+            const found = [];
+            for (const sel of selectors) {
+              const els = document.querySelectorAll(sel);
+              for (const el of els) {
+                if (el.offsetParent === null) continue;
+                const text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+                if (text && text.length < 50) found.push(text);
+              }
             }
-            return false;
-          }).catch(() => false);
+            return found;
+          }).catch(() => []);
+          const hasInteractive = stuckInfo.length > 0;
 
           if (hasInteractive) {
             stuckNotified = true;
-            warn('Agent appears stuck — interactive elements detected but no auto-clicks');
+            const btnList = stuckInfo.slice(0, 8).join(', ');
+            warn(`Agent appears stuck — visible buttons: ${btnList}`);
+            const msg = `⏳ Agent may be stuck (idle ${Math.round(idleMs / 1000)}s)\n` +
+              `Visible buttons: ${btnList}\n` +
+              'Send `ss` to screenshot, or `click <text>` to unblock.';
             if (slackRemote.enabled()) {
-              await slackRemote.notifyBlocked(
-                '⏳ Agent may be stuck — no auto-clicks for ' +
-                Math.round(idleMs / 1000) + 's but interactive buttons are visible.\n' +
-                'Send `ss` to check, or `click <text>` to unblock.'
-              );
+              await slackRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
             } else if (tgRemote.enabled()) {
-              await tgRemote.notifyBlocked(
-                '⏳ Agent may be stuck — no auto-clicks for ' +
-                Math.round(idleMs / 1000) + 's but interactive buttons are visible.'
-              );
+              await tgRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
             }
           }
         }
