@@ -307,9 +307,6 @@ async function run() {
   if (slackRemote.enabled()) {
     log('💬  Slack remote control enabled (two-way: screenshot + reply)');
   }
-  if (slackRemote.enabled() || tgRemote.enabled()) {
-    log(`⏳  Stuck detection: notify after ${STUCK_TIMEOUT_MS / 1000}s idle with visible buttons`);
-  }
   if (notifyEnabled()) {
     const channels = [];
     if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push('Telegram');
@@ -319,15 +316,15 @@ async function run() {
   } else {
     log('📨  Notifications disabled (set TELEGRAM_*, WECOM_*, or PUSHPLUS_* env vars to enable)');
   }
+  const STUCK_TIMEOUT_MS = parseInt(process.env.STUCK_TIMEOUT_MS, 10) || 60000;
+  if (slackRemote.enabled() || tgRemote.enabled()) {
+    log(`⏳  Stuck detection: notify after ${STUCK_TIMEOUT_MS / 1000}s idle with visible buttons`);
+  }
   log('Press Ctrl+C to stop.\n');
 
   let browser = null;
   let running = true;
   let lifetime = 0;
-
-  // Stuck detection: if no auto-clicks for STUCK_TIMEOUT_MS and there are
-  // visible interactive elements, notify via Slack/TG.
-  const STUCK_TIMEOUT_MS = parseInt(process.env.STUCK_TIMEOUT_MS, 10) || 60000;
   let lastClickTime = Date.now();
   let stuckNotified = false;
 
