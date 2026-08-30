@@ -11,6 +11,12 @@ const RECONNECT_MS = 3000;
 // Cursor opens/closes canvas + preview webviews constantly; logging each one
 // buries the actual click events. Set VERBOSE_TARGETS=1 to debug attachment.
 const VERBOSE_TARGETS = process.env.VERBOSE_TARGETS === '1';
+// Periodic proof-of-life so a silent failure is visible in the log.
+const HEARTBEAT_MS = process.env.HEARTBEAT_MS === '0'
+  ? 0
+  : (parseInt(process.env.HEARTBEAT_MS, 10) || 300000);
+const DEAD_POLLS_BEFORE_RECONNECT =
+  parseInt(process.env.DEAD_POLLS_BEFORE_RECONNECT, 10) || 20;
 
 // --- Notification config (set via env vars) ---
 // Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
@@ -156,9 +162,33 @@ async function findAndClickInFrame(frame) {
         if (now - t > 60000) CLICKS.delete(k);
       }
 
+      // Cursor class strings run past 1100 chars and share long prefixes, so
+      // truncating collapsed dozens of distinct buttons onto one signature.
+      // Hash the full class instead to keep the key short but discriminating.
+      function hash(str) {
+        let h = 5381;
+        for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0;
+        return h.toString(36);
+      }
+
+      // Many Cursor buttons share an identical class and empty text (icon
+      // buttons), so class+text alone still collapses ~47 of them together.
+      // Add a DOM path so siblings stay distinct.
+      function domPath(el) {
+        const parts = [];
+        let node = el;
+        for (let depth = 0; node && node.parentElement && depth < 6; depth++) {
+          const parent = node.parentElement;
+          parts.push(Array.prototype.indexOf.call(parent.children, node));
+          node = parent;
+        }
+        return parts.join('.');
+      }
+
       function signature(el) {
         const text = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-        return `${tag(el)}|${(el.className || '').toString().slice(0, 80)}|${text}`;
+        const cls = (el.className || '').toString();
+        return `${tag(el)}|${hash(cls)}|${text}|${domPath(el)}`;
       }
 
       function tryClick(el, label) {
@@ -352,13 +382,16 @@ function windowLabel(target, index) {
 
 async function pollAllPages(browser) {
   let totalClicked = 0;
+  let scannedFrames = 0;
   const allUnknown = [];
   const entries = await collectPages(browser);
 
   for (const [i, { page, target }] of entries.entries()) {
     const where = windowLabel(target, i);
     try {
+      if (page.isClosed && page.isClosed()) continue;
       for (const frame of page.frames()) {
+        scannedFrames++;
         const { clicked, unknown } = await findAndClickInFrame(frame);
         for (const label of clicked) {
           log(`✅  Auto-clicked: "${label}"  [${where}]`);
@@ -383,6 +416,11 @@ async function pollAllPages(browser) {
     });
     if (newLabels.length > 0) {
       for (const l of newLabels) _recentlyNotified.set(l, now);
+      // Labels include volatile text (file names, diff counts), so this map
+      // grows unbounded over a long session unless old entries are dropped.
+      for (const [label, t] of _recentlyNotified) {
+        if (now - t > 300000) _recentlyNotified.delete(label);
+      }
       warn(`Unknown element(s) detected: ${newLabels.join(', ')}`);
 
       if (slackRemote.enabled()) {
@@ -404,7 +442,7 @@ async function pollAllPages(browser) {
     }
   }
 
-  return totalClicked;
+  return { totalClicked, scannedFrames };
 }
 
 async function run() {
@@ -436,6 +474,8 @@ async function run() {
   let lifetime = 0;
   let lastClickTime = Date.now();
   let stuckNotified = false;
+  let deadPolls = 0;
+  let lastHeartbeat = Date.now();
 
   process.on('SIGINT', () => {
     log(`\nStopping. Total auto-clicks this session: ${lifetime}`);
@@ -487,9 +527,11 @@ async function run() {
         tgRemote.start(pageGetter);
         slackRemote.start(pageGetter);
 
+        browser.setMaxListeners(0);
         browser.on('disconnected', () => {
           warn('Lost connection to Cursor. Will retry...');
           browser = null;
+          deadPolls = 0;
         });
       } catch {
         warn(
@@ -502,12 +544,35 @@ async function run() {
     }
 
     try {
-      const clicked = await pollAllPages(browser);
+      const { totalClicked: clicked, scannedFrames } = await pollAllPages(browser);
       lifetime += clicked;
+
+      // isConnected() stays true even when every renderer we had attached is
+      // gone (window reload, renderer crash, workbench navigation). Without
+      // this check the loop spins forever against dead handles and the script
+      // looks alive while silently doing nothing -- the "needs a restart" case.
+      if (scannedFrames === 0) {
+        deadPolls++;
+        if (deadPolls >= DEAD_POLLS_BEFORE_RECONNECT) {
+          warn(`No live frames for ${deadPolls} polls; forcing reconnect.`);
+          try { browser.disconnect(); } catch {}
+          browser = null;
+          deadPolls = 0;
+          await sleep(RECONNECT_MS);
+          continue;
+        }
+      } else {
+        deadPolls = 0;
+      }
 
       if (clicked > 0) {
         lastClickTime = Date.now();
         stuckNotified = false;
+      }
+
+      if (HEARTBEAT_MS > 0 && Date.now() - lastHeartbeat >= HEARTBEAT_MS) {
+        lastHeartbeat = Date.now();
+        log(`💓  alive | frames=${scannedFrames} clicks=${lifetime}`);
       }
 
       // Stuck detection
