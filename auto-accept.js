@@ -275,17 +275,67 @@ async function findAndClickInFrame(frame) {
 
 const _recentlyNotified = new Map(); // label -> timestamp
 
+// browser.pages() only returns top-level page targets. Cursor renders extra UI
+// (secondary windows, embedded webviews) in targets that pages() omits, so
+// enumerate targets directly and attach to every one that exposes a page.
+async function collectPages(browser) {
+  const seen = new Set();
+  const out = [];
+
+  const push = (page, target) => {
+    if (!page || seen.has(page)) return;
+    seen.add(page);
+    out.push({ page, target });
+  };
+
+  try {
+    for (const page of await browser.pages()) push(page, null);
+  } catch {
+    // fall through to target enumeration
+  }
+
+  let targets = [];
+  try { targets = browser.targets(); } catch { targets = []; }
+
+  for (const target of targets) {
+    const type = target.type();
+    if (type !== 'page' && type !== 'webview' && type !== 'background_page') continue;
+    try {
+      push(await target.page(), target);
+    } catch {
+      // target may be detached or not attachable
+    }
+  }
+
+  return out;
+}
+
+// Short, stable label so logs say which window a click came from.
+function windowLabel(target, index) {
+  if (!target) return `win${index}`;
+  const url = target.url() || '';
+  const type = target.type();
+  if (url.includes('workbench.html')) return `win${index}:workbench`;
+  if (!url || url === 'about:blank') return `win${index}:${type}`;
+  try {
+    return `win${index}:${type}:${new URL(url).host || url.slice(0, 24)}`;
+  } catch {
+    return `win${index}:${type}`;
+  }
+}
+
 async function pollAllPages(browser) {
   let totalClicked = 0;
   const allUnknown = [];
-  const pages = await browser.pages();
+  const entries = await collectPages(browser);
 
-  for (const page of pages) {
+  for (const [i, { page, target }] of entries.entries()) {
+    const where = windowLabel(target, i);
     try {
       for (const frame of page.frames()) {
         const { clicked, unknown } = await findAndClickInFrame(frame);
         for (const label of clicked) {
-          log(`✅  Auto-clicked: "${label}"`);
+          log(`✅  Auto-clicked: "${label}"  [${where}]`);
           totalClicked++;
         }
         if (unknown?.length) {
@@ -377,11 +427,32 @@ async function run() {
           browserURL: `http://127.0.0.1:${CDP_PORT}`,
           defaultViewport: null,
         });
+        const initial = await collectPages(browser);
         log('🔗  Connected to Cursor via CDP');
+        log(`🪟  Watching ${initial.length} window(s)/webview(s)`);
         log('Monitoring for Run / Accept / Keep buttons...\n');
 
+        // Windows opened after connect must be picked up too.
+        browser.on('targetcreated', async (target) => {
+          const type = target.type();
+          if (type !== 'page' && type !== 'webview') return;
+          try {
+            if (await target.page()) log(`🪟  New ${type} attached: ${target.url().slice(0, 60)}`);
+          } catch {}
+        });
+        browser.on('targetdestroyed', (target) => {
+          const type = target.type();
+          if (type === 'page' || type === 'webview') log(`🪟  ${type} closed`);
+        });
+
+        // Prefer the real workbench window for screenshots / remote control.
         const pageGetter = async () => {
-          try { return (await browser.pages())[0]; } catch { return null; }
+          try {
+            const entries = await collectPages(browser);
+            if (entries.length === 0) return null;
+            const main = entries.find(e => (e.target?.url() || '').includes('workbench.html'));
+            return (main || entries[0]).page;
+          } catch { return null; }
         };
         tgRemote.start(pageGetter);
         slackRemote.start(pageGetter);
@@ -412,9 +483,11 @@ async function run() {
       // Stuck detection
       const idleMs = Date.now() - lastClickTime;
       if (idleMs > STUCK_TIMEOUT_MS && !stuckNotified) {
-        const page = (await browser.pages())[0];
-        if (page) {
-          const stuckInfo = await page.evaluate(() => {
+        const entries = await collectPages(browser);
+        const stuckInfo = [];
+        for (const [i, { page, target }] of entries.entries()) {
+          const where = windowLabel(target, i);
+          const found = await page.evaluate(() => {
             const selectors = [
               '.ui-shell-tool-call__approval-row button',
               'button.ui-button',
@@ -436,20 +509,21 @@ async function run() {
             }
             return found;
           }).catch(() => []);
-          const hasInteractive = stuckInfo.length > 0;
 
-          if (hasInteractive) {
-            stuckNotified = true;
-            const btnList = stuckInfo.slice(0, 8).join(', ');
-            warn(`Agent appears stuck — visible buttons: ${btnList}`);
-            const msg = `⏳ Agent may be stuck (idle ${Math.round(idleMs / 1000)}s)\n` +
-              `Visible buttons: ${btnList}\n` +
-              'Send `ss` to screenshot, or `click <text>` to unblock.';
-            if (slackRemote.enabled()) {
-              await slackRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
-            } else if (tgRemote.enabled()) {
-              await tgRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
-            }
+          for (const text of found) stuckInfo.push(`${text} [${where}]`);
+        }
+
+        if (stuckInfo.length > 0) {
+          stuckNotified = true;
+          const btnList = stuckInfo.slice(0, 8).join(', ');
+          warn(`Agent appears stuck — visible buttons: ${btnList}`);
+          const msg = `⏳ Agent may be stuck (idle ${Math.round(idleMs / 1000)}s)\n` +
+            `Visible buttons: ${btnList}\n` +
+            'Send `ss` to screenshot, or `click <text>` to unblock.';
+          if (slackRemote.enabled()) {
+            await slackRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
+          } else if (tgRemote.enabled()) {
+            await tgRemote.notifyBlocked(msg, stuckInfo.slice(0, 8));
           }
         }
       }
