@@ -8,6 +8,9 @@ const slackRemote = require('./slack-remote');
 const CDP_PORT = process.env.CDP_PORT || 9222;
 const POLL_MS  = parseInt(process.env.POLL_MS, 10) || 300;
 const RECONNECT_MS = 3000;
+// Cursor opens/closes canvas + preview webviews constantly; logging each one
+// buries the actual click events. Set VERBOSE_TARGETS=1 to debug attachment.
+const VERBOSE_TARGETS = process.env.VERBOSE_TARGETS === '1';
 
 // --- Notification config (set via env vars) ---
 // Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
@@ -141,10 +144,33 @@ async function findAndClickInFrame(frame) {
 
       function tag(el) { return (el || '').tagName?.toLowerCase(); }
 
+      // ALREADY only dedupes within one evaluate() call, so a button that
+      // survives its click gets re-clicked every poll. Keep the cooldown on
+      // window (not on the element) so it also survives React re-rendering
+      // the node with identical attributes.
+      const COOLDOWN_MS = 5000;
+      if (!window.__autoAcceptClicks) window.__autoAcceptClicks = new Map();
+      const CLICKS = window.__autoAcceptClicks;
+      const now = Date.now();
+      for (const [k, t] of CLICKS) {
+        if (now - t > 60000) CLICKS.delete(k);
+      }
+
+      function signature(el) {
+        const text = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+        return `${tag(el)}|${(el.className || '').toString().slice(0, 80)}|${text}`;
+      }
+
       function tryClick(el, label) {
         const key = `${tag(el)}:${el.className}`;
         if (ALREADY.has(key)) return;
         ALREADY.add(key);
+
+        const sig = signature(el);
+        const last = CLICKS.get(sig);
+        if (last && now - last < COOLDOWN_MS) return;
+
+        CLICKS.set(sig, now);
         el.click();
         results.push(label);
       }
@@ -432,18 +458,22 @@ async function run() {
         log(`🪟  Watching ${initial.length} window(s)/webview(s)`);
         log('Monitoring for Run / Accept / Keep buttons...\n');
 
-        // Windows opened after connect must be picked up too.
-        browser.on('targetcreated', async (target) => {
-          const type = target.type();
-          if (type !== 'page' && type !== 'webview') return;
-          try {
-            if (await target.page()) log(`🪟  New ${type} attached: ${target.url().slice(0, 60)}`);
-          } catch {}
-        });
-        browser.on('targetdestroyed', (target) => {
-          const type = target.type();
-          if (type === 'page' || type === 'webview') log(`🪟  ${type} closed`);
-        });
+        // Windows opened after connect are picked up automatically by
+        // collectPages(); these handlers only log, and Cursor churns through
+        // short-lived canvas/preview webviews, so keep them quiet by default.
+        if (VERBOSE_TARGETS) {
+          browser.on('targetcreated', async (target) => {
+            const type = target.type();
+            if (type !== 'page' && type !== 'webview') return;
+            try {
+              if (await target.page()) log(`🪟  New ${type} attached: ${target.url().slice(0, 60)}`);
+            } catch {}
+          });
+          browser.on('targetdestroyed', (target) => {
+            const type = target.type();
+            if (type === 'page' || type === 'webview') log(`🪟  ${type} closed`);
+          });
+        }
 
         // Prefer the real workbench window for screenshots / remote control.
         const pageGetter = async () => {
@@ -488,23 +518,41 @@ async function run() {
         for (const [i, { page, target }] of entries.entries()) {
           const where = windowLabel(target, i);
           const found = await page.evaluate(() => {
+            // Only elements that represent a real pending decision. A bare
+            // `button.ui-button` matches the whole toolbar (Update, Terminal,
+            // Files, model picker...), which is always present and made the
+            // stuck detector fire constantly.
             const selectors = [
               '.ui-shell-tool-call__approval-row button',
-              'button.ui-button',
+              '[class*="approval-row"] button',
               'button.hoverButton.partialHoverButton',
-              'a.monaco-button.monaco-text-button',
+              '.monaco-dialog-box button',
+              '.monaco-dialog-box a.monaco-button',
               '[class*="switch-mode"]',
-              '[class*="dialog"] button',
-              '[class*="notification"] button',
-              '[class*="modal"] button',
             ];
+            const ACTIONABLE = new Set([
+              'run', 'run command', 'keep file', 'keep all', 'accept',
+              'accept all', 'allow', 'approve', 'continue', 'proceed',
+              'yes', 'confirm', 'ok', 'save all & run', 'skip', 'always run',
+              'reject', 'cancel', 'deny',
+            ]);
+
             const found = [];
+            const seen = new Set();
             for (const sel of selectors) {
-              const els = document.querySelectorAll(sel);
-              for (const el of els) {
+              for (const el of document.querySelectorAll(sel)) {
                 if (el.offsetParent === null) continue;
                 const text = (el.textContent || '').trim().replace(/\s+/g, ' ');
-                if (text && text.length < 50) found.push(text);
+                if (!text || text.length >= 50) continue;
+                const norm = text.toLowerCase();
+                const actionable = ACTIONABLE.has(norm) ||
+                                   sel.includes('approval-row') ||
+                                   sel.includes('partialHoverButton') ||
+                                   sel.includes('switch-mode');
+                if (!actionable) continue;
+                if (seen.has(text)) continue;
+                seen.add(text);
+                found.push(text);
               }
             }
             return found;
@@ -513,7 +561,11 @@ async function run() {
           for (const text of found) stuckInfo.push(`${text} [${where}]`);
         }
 
-        if (stuckInfo.length > 0) {
+        if (stuckInfo.length === 0) {
+          // Nothing is actually waiting on us; treat this as activity so the
+          // next genuine block re-arms instead of staying latched.
+          lastClickTime = Date.now();
+        } else {
           stuckNotified = true;
           const btnList = stuckInfo.slice(0, 8).join(', ');
           warn(`Agent appears stuck — visible buttons: ${btnList}`);
