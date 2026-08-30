@@ -17,6 +17,12 @@ const HEARTBEAT_MS = process.env.HEARTBEAT_MS === '0'
   : (parseInt(process.env.HEARTBEAT_MS, 10) || 300000);
 const DEAD_POLLS_BEFORE_RECONNECT =
   parseInt(process.env.DEAD_POLLS_BEFORE_RECONNECT, 10) || 20;
+// Repeat warnings for the same unknown element back off up to this interval.
+const NOTIFY_MAX_BACKOFF_MS =
+  parseInt(process.env.NOTIFY_MAX_BACKOFF_MS, 10) || 1800000;
+// Forget a label once it has not reappeared for this long.
+const NOTIFY_FORGET_MS =
+  parseInt(process.env.NOTIFY_FORGET_MS, 10) || 3600000;
 
 // --- Notification config (set via env vars) ---
 // Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
@@ -144,9 +150,20 @@ async function findAndClickInFrame(frame) {
         'skip', 'undo file', 'undo all', 'undo', 'reject', 'cancel',
         'deny', 'no', 'review', 'new agent', 'browse marketplace', 'stop',
       ]);
+      // Not approval controls: IDE housekeeping prompts that linger in the
+      // notification area and would otherwise be reported as unknown forever.
       const NOISE = new Set([
         'cursor_test', 'outline', 'timeline', 'cursor tab',
+        'never show again', "install 'code'", "install 'cursor'",
+        "install 'code' command", "install 'cursor' command",
+        'install', 'dismiss', 'later', 'not now', 'remind me later',
+        'source control', 'explorer', 'extensions', 'search',
+        'show all commands', 'open settings', 'manage', 'more actions...',
       ]);
+      const NOISE_PREFIXES = [
+        "install '", 'install "', 'never show', 'don\'t show',
+        'do not show', 'remind me',
+      ];
 
       function tag(el) { return (el || '').tagName?.toLowerCase(); }
 
@@ -306,6 +323,9 @@ async function findAndClickInFrame(frame) {
             const text = clean(btn.textContent || '');
             if (!text || text.length > 40) continue;
             if (WL.has(text) || BL.has(text) || NOISE.has(text)) continue;
+            // Wording varies ("Install 'code'" vs "Install 'code' command"),
+            // so also drop anything starting with a known-noise phrase.
+            if (NOISE_PREFIXES.some(p => text.startsWith(p))) continue;
             unknown.push(btn.textContent.trim());
           }
         }
@@ -408,18 +428,31 @@ async function pollAllPages(browser) {
 
   if (allUnknown.length > 0) {
     const uniqueLabels = [...new Set(allUnknown)];
-    // Dedup: only notify once per label per 30s
     const now = Date.now();
+
+    // A dismissible-but-ignored notification (e.g. "Install 'code' command")
+    // stays in the DOM indefinitely. With a flat 30s window it re-warned every
+    // poll cycle forever. Back off geometrically per label instead, so a
+    // genuinely new element is still reported promptly while a standing one
+    // fades out.
     const newLabels = uniqueLabels.filter(l => {
-      const last = _recentlyNotified.get(l);
-      return !last || (now - last) > 30000;
+      const rec = _recentlyNotified.get(l);
+      if (!rec) return true;
+      return (now - rec.at) > rec.wait;
     });
+
     if (newLabels.length > 0) {
-      for (const l of newLabels) _recentlyNotified.set(l, now);
-      // Labels include volatile text (file names, diff counts), so this map
-      // grows unbounded over a long session unless old entries are dropped.
-      for (const [label, t] of _recentlyNotified) {
-        if (now - t > 300000) _recentlyNotified.delete(label);
+      for (const l of newLabels) {
+        const prev = _recentlyNotified.get(l);
+        const wait = prev
+          ? Math.min(prev.wait * 4, NOTIFY_MAX_BACKOFF_MS)
+          : 30000;
+        _recentlyNotified.set(l, { at: now, wait });
+      }
+      // Labels embed volatile text (file names, diff counts), so drop entries
+      // that have not recurred for a while to keep the map bounded.
+      for (const [label, rec] of _recentlyNotified) {
+        if (now - rec.at > NOTIFY_FORGET_MS) _recentlyNotified.delete(label);
       }
       warn(`Unknown element(s) detected: ${newLabels.join(', ')}`);
 
