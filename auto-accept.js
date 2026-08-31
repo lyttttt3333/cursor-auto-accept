@@ -521,11 +521,25 @@ async function run() {
 
   while (running) {
     if (!browser || !browser.isConnected()) {
+      // Only the connect() call may report "cannot reach". Post-connect setup
+      // used to sit in this try too, so any failure there printed a bogus
+      // "Cannot reach Cursor" right after "Connected".
       try {
         browser = await puppeteer.connect({
           browserURL: `http://127.0.0.1:${CDP_PORT}`,
           defaultViewport: null,
         });
+      } catch {
+        warn(
+          `Cannot reach Cursor on port ${CDP_PORT}. ` +
+          `Make sure Cursor is running with --remote-debugging-port=${CDP_PORT}`
+        );
+        browser = null;
+        await sleep(RECONNECT_MS);
+        continue;
+      }
+
+      try {
         const initial = await collectPages(browser);
         log('🔗  Connected to Cursor via CDP');
         log(`🪟  Watching ${initial.length} window(s)/webview(s)`);
@@ -560,17 +574,15 @@ async function run() {
         tgRemote.start(pageGetter);
         slackRemote.start(pageGetter);
 
-        browser.setMaxListeners(0);
         browser.on('disconnected', () => {
           warn('Lost connection to Cursor. Will retry...');
           browser = null;
           deadPolls = 0;
         });
-      } catch {
-        warn(
-          `Cannot reach Cursor on port ${CDP_PORT}. ` +
-          `Make sure Cursor is running with --remote-debugging-port=${CDP_PORT}`
-        );
+      } catch (err) {
+        warn(`Connected, but setup failed: ${err.message}. Retrying...`);
+        try { browser.disconnect(); } catch {}
+        browser = null;
         await sleep(RECONNECT_MS);
         continue;
       }
