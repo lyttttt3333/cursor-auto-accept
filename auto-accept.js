@@ -23,6 +23,10 @@ const NOTIFY_MAX_BACKOFF_MS =
 // Forget a label once it has not reappeared for this long.
 const NOTIFY_FORGET_MS =
   parseInt(process.env.NOTIFY_FORGET_MS, 10) || 3600000;
+// Per-frame evaluate deadline. Puppeteer's 30s default lets one wedged webview
+// stall every poll; approval buttons need a far tighter loop than that.
+const EVAL_TIMEOUT_MS =
+  parseInt(process.env.EVAL_TIMEOUT_MS, 10) || 2000;
 
 // --- Notification config (set via env vars) ---
 // Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
@@ -124,9 +128,23 @@ function cleanButtonText(raw) {
     .toLowerCase();
 }
 
+// Frames that stop responding (short-lived webviews, crashed renderers) would
+// otherwise block the whole poll for puppeteer's 30s default, one frame at a
+// time. Race every evaluate against a short deadline instead.
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout:${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function findAndClickInFrame(frame) {
   try {
-    const clicked = await frame.evaluate(() => {
+    if (frame.isDetached && frame.isDetached()) {
+      return { clicked: [], unknown: [], ok: false };
+    }
+    const clicked = await withTimeout(frame.evaluate(() => {
       const results = [];
       const unknown = [];
       const ALREADY = new Set();
@@ -342,10 +360,12 @@ async function findAndClickInFrame(frame) {
       }
 
       return { clicked: results, unknown };
-    });
-    return clicked || { clicked: [], unknown: [] };
+    }), EVAL_TIMEOUT_MS, 'evaluate');
+    return { ...(clicked || { clicked: [], unknown: [] }), ok: true };
   } catch {
-    return { clicked: [], unknown: [] };
+    // Distinguish "scanned successfully" from "could not reach this frame";
+    // the caller uses ok to decide whether the connection is still usable.
+    return { clicked: [], unknown: [], ok: false };
   }
 }
 
@@ -377,9 +397,10 @@ async function collectPages(browser) {
     const type = target.type();
     if (type !== 'page' && type !== 'webview' && type !== 'background_page') continue;
     try {
-      push(await target.page(), target);
+      // Attaching to a wedged target can hang just like evaluate() does.
+      push(await withTimeout(target.page(), EVAL_TIMEOUT_MS, 'attach'), target);
     } catch {
-      // target may be detached or not attachable
+      // target may be detached, unattachable, or unresponsive
     }
   }
 
@@ -411,8 +432,11 @@ async function pollAllPages(browser) {
     try {
       if (page.isClosed && page.isClosed()) continue;
       for (const frame of page.frames()) {
-        scannedFrames++;
-        const { clicked, unknown } = await findAndClickInFrame(frame);
+        const { clicked, unknown, ok } = await findAndClickInFrame(frame);
+        // Count only frames we could actually execute in. Counting every
+        // frame we merely enumerated meant a fully unresponsive renderer
+        // still looked healthy, so the dead-connection reconnect never fired.
+        if (ok) scannedFrames++;
         for (const label of clicked) {
           log(`✅  Auto-clicked: "${label}"  [${where}]`);
           totalClicked++;
@@ -627,7 +651,7 @@ async function run() {
         const stuckInfo = [];
         for (const [i, { page, target }] of entries.entries()) {
           const where = windowLabel(target, i);
-          const found = await page.evaluate(() => {
+          const found = await withTimeout(page.evaluate(() => {
             // Only elements that represent a real pending decision. A bare
             // `button.ui-button` matches the whole toolbar (Update, Terminal,
             // Files, model picker...), which is always present and made the
@@ -666,7 +690,7 @@ async function run() {
               }
             }
             return found;
-          }).catch(() => []);
+          }), EVAL_TIMEOUT_MS, 'stuck-scan').catch(() => []);
 
           for (const text of found) stuckInfo.push(`${text} [${where}]`);
         }
